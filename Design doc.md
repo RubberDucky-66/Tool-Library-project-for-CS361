@@ -73,6 +73,7 @@ The following are beyond the scope of the system and are not required for the so
 * **Staff Discipline on Physical Checks:** Clerks reliably inspect physical photo IDs at checkout and verify kit inventory lists at check-in.
 * **Initial Launch:** The system will support the county's base of ~100,000 cardholders (~5,000 monthly active users) and launch with ~50 tool types (~200 borrowable items).
 * **Atomic Operations:** Database operations for checkouts, waitlist promotions, and renewals will execute atomically so two patrons cannot claim the same physical tool or waitlist slot concurrently.
+* **Unconfirmed Policy Rules:** These rules were not stated by the client and are pending confirmation: a loan cannot be renewed while the tool has a waitlist; a patron with 5 active loans cannot join a waitlist; an unpaid tool fee balance blocks new checkouts and waitlist holds; and a tool marked lost is billed its full replacement value immediately instead of accruing capped late fees.
 
 ---
 
@@ -125,8 +126,8 @@ flowchart TB
     Gateway --> AdminSvc
     Gateway --> ReportSvc
 
-    CronWorker -->|Expire 3-Day Holds & Accrue Fines| WaitlistSvc
-    CronWorker -->|Dispatch Reminders| CircSvc
+    CronWorker -->|Expire 3-Day Holds| WaitlistSvc
+    CronWorker -->|Accrue Fines & Dispatch Reminders| CircSvc
 
     CatalogSvc --> DB
     CircSvc --> DB
@@ -144,7 +145,7 @@ flowchart TB
 * **Client Layer (`PatronUI`, `StaffUI`, `ScannerHW`):** Responsive, WCAG 2.1 Level AA web interfaces for patrons and staff that render across desktop browsers and mobile viewports. Integrates with existing barcode scanners and local label/receipt printers.
 * **Web Server / API Router & RBAC Middleware (`Gateway`):** Terminates HTTPS, validates employee sessions, enforces role-based access control (`Public`, `Patron`, `Clerk`, `Cataloger`, `Manager`) on every endpoint, and routes requests to internal services.
 * **Catalog & Inventory Service (`CatalogSvc`):** Handles catalog search and filtering, live waitlist counts, internal barcode ID generation (`TL-XXXXX`), kit component checklists, tool additions/donations, retirements, and `In Maintenance` status updates.
-* **Circulation & Fee Engine (`CircSvc`):** Enforces borrowing eligibility (18+ county resident, signed electronic waiver, 5-tool cap, no overdue/lost tools), closed-day due-date shifting, one-time loan renewals, kit check-ins, and late/lost fee calculations.
+* **Circulation & Fee Engine (`CircSvc`):** Enforces borrowing eligibility (18+ county resident, signed electronic waiver, 5-tool cap, no overdue/lost tools), records one-time electronic waivers, closed-day due-date shifting, one-time loan renewals, kit check-ins, and late/lost fee calculations.
 * **Waitlist & Hold Scheduler (`WaitlistSvc`):** Manages FIFO waitlists per tool, promotes the next patron when a tool becomes `Ready to Borrow`, starts the 3-day pickup timer, and processes patron or staff cancellations.
 * **Background Scheduler (`CronWorker`):** Runs idempotent scheduled checks to expire uncollected 3-day holds, advance waitlists, accrue daily late fees after the 1-day grace period, and queue due-date reminders.
 * **Staff & Location Admin Service (`AdminSvc`):** Manages branch operating hours, closed dates, staff roles (`Clerk`, `Cataloger`, `Manager`), and proxies new library card issuance to the County Membership & Authorization API.
@@ -294,7 +295,7 @@ erDiagram
 * `Report` - Structured report object containing summary rows, timestamps, and CSV-exportable records for printing.
 
 ### Functions:
-1. `PatronService : verifyEligibility`
+1. `CirculationService : verifyEligibility`
     * **Signature:** `verifyEligibility(cardNumber : string) -> EligibilityResult`
     * **Purpose:** Queries the County Membership & Authorization API in real time and checks local tool records to determine if a patron can reserve or borrow tools.
     * **Requires:** `cardNumber` must be a non-empty county library card identifier.
@@ -302,7 +303,7 @@ erDiagram
     * **Guarantees:** Returns an `EligibilityResult` detailing whether the patron is eligible to borrow or join a waitlist; blocks youth (under 18), non-resident, or delinquent tool accounts without checking Book Library System overdue status.
     * **Notes:** Enforces complete isolation between overdue books and tool borrowing privileges.
 
-2. `PatronService : signWaiver`
+2. `CirculationService : signWaiver`
     * **Signature:** `signWaiver(cardNumber : string, agreed : boolean) -> boolean`
     * **Purpose:** Records a patron's one-time electronic liability waiver acceptance prior to their first tool checkout.
     * **Requires:** `cardNumber` must belong to a verified adult county resident; `agreed` must be `true`.
@@ -329,8 +330,8 @@ erDiagram
 5. `CirculationService : checkOutTools`
     * **Signature:** `checkOutTools(cardNumber : string, toolIds : List<string>, photoIdVerified : boolean, employeeId : string) -> boolean`
     * **Purpose:** Allows library staff to process the physical handover of up to five tools or kits to a verified patron.
-    * **Requires:** `photoIdVerified` must be `true`, `waiverSigned` must be `true`, `employeeId` must belong to an active staff member, every tool in `toolIds` must have status `"Ready to Borrow"`, and `(activeLoans + toolIds.size()) <= 5`.
-    * **Outcomes:** Atomically creates `LOAN` records with due dates set to `loanDurationDays` (up to 14 calendar days, shifted forward past any closed branch dates), updates each tool's status to `"Checked Out"`, and logs the transaction to permanent history.
+    * **Requires:** `photoIdVerified` must be `true`, `waiverSigned` must be `true`, `employeeId` must belong to an active staff member, every tool in `toolIds` must have status `"Ready to Borrow"`, any tool with a `"Ready for Pickup"` waitlist entry may only go to the patron on that entry, and `(activeLoans + toolIds.size()) <= 5`.
+    * **Outcomes:** Atomically creates `LOAN` records with due dates set to `loanDurationDays` (up to 14 calendar days, shifted forward past any closed branch dates), updates each tool's status to `"Checked Out"`, marks the patron's matching `"Ready for Pickup"` waitlist entry (if any) as `"Fulfilled"`, and logs the transaction to permanent history.
     * **Guarantees:** Returns `true` when all tools in the cart are checked out; rolls back the entire transaction and returns `false` if any eligibility rule or concurrency lock fails.
     * **Notes:** Enforces staff-mediated handoffs, physical photo ID inspection, and the one-time waiver prerequisite.
 
@@ -366,7 +367,15 @@ erDiagram
     * **Guarantees:** Returns the generated `toolId` barcode string upon successful persistence; throws an authorization error if invoked by a `Clerk`.
     * **Notes:** Donated tools follow the same intake workflow as purchased tools with `isDonated = true`.
 
-10. `OperationalReportsService : generateReport`
+10. `CatalogInventoryService : updateToolStatus`
+    * **Signature:** `updateToolStatus(toolId : string, newStatus : ToolStatus, notes : string, employeeId : string) -> boolean`
+    * **Purpose:** Lets staff move a tool that is not checked out between `"In Maintenance"` and `"Ready to Borrow"`, or retire it.
+    * **Requires:** `toolId` must exist and not be `"Checked Out"`; `newStatus` must be `"In Maintenance"`, `"Ready to Borrow"`, or `"Retired"`; `employeeId` must belong to an active staff member, and only a `Cataloger` or `Manager` may set `"Retired"`.
+    * **Outcomes:** Updates the tool's status and writes a `MAINTENANCE_LOG` entry with `notes`. Setting `"Ready to Borrow"` resolves open maintenance logs and, if the tool has a waitlist, promotes the next patron to `"Ready for Pickup"`, starts their 3-day pickup window, and sends a pickup notification.
+    * **Guarantees:** Returns `true` once the status change and any waitlist promotion commit; returns `false` if the tool is checked out or the caller lacks permission.
+    * **Notes:** Waitlist positions are preserved while a tool is `"In Maintenance"`.
+
+11. `OperationalReportsService : generateReport`
     * **Signature:** `generateReport(type : ReportType, locationId : string, format : string) -> Report`
     * **Purpose:** Enables staff to generate and print or export operational reports for branch activity.
     * **Requires:** `type` must be a valid `ReportType`; caller must be an authenticated `Clerk`, `Cataloger`, or `Manager`.
@@ -374,7 +383,7 @@ erDiagram
     * **Guarantees:** Returns a populated `Report` object matching the selected report type; returns an empty report structure if no records match.
     * **Notes:** Supports all four required operational reports from the staff portal.
 
-11. `StaffAdminService : updateStaffRole`
+12. `StaffAdminService : updateStaffRole`
     * **Signature:** `updateStaffRole(targetEmployeeId : string, newRole : StaffRole, managerId : string) -> boolean`
     * **Purpose:** Allows a Manager to add, remove, or change permission tiers (`Clerk`, `Cataloger`, `Manager`) for staff accounts linked to county employee credentials.
     * **Requires:** `managerId` must belong to an active `Manager`; `newRole` must be a valid `StaffRole`.
